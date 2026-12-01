@@ -71,6 +71,7 @@ main{padding-top:20px;display:flex;flex-direction:column;gap:16px}
 .btn.ghost{background:transparent}
 .btn[disabled]{opacity:.45;cursor:not-allowed}
 .chip{display:inline-block;border-radius:999px;padding:1px 10px;font-size:12px;background:var(--surface-2);color:var(--muted);white-space:nowrap}
+.chip.adh{background:#e6f0ff;color:#1d4ed8}
 .chip.tiny{font-size:11px;padding:0 8px;background:var(--warn-soft);color:var(--warn)}
 .chip.ok{background:var(--ok-soft);color:var(--ok)}
 .chip.old{background:var(--warn-soft);color:var(--warn)}
@@ -650,7 +651,10 @@ function moveItem(arr, i, dir){ if (arr[i].group){ if (!canMoveIn(arr, i, dir)) 
 const roundOrders = rid => Object.values(S.orders).filter(o => o.rid === rid).sort((a, b) => (a.seq || 0) - (b.seq || 0));
 const openOrders = () => Object.values(S.orders).filter(o => o.status !== "packed" && S.rounds[o.rid]).sort((a, b) => (a.seq || 0) - (b.seq || 0));
 const lotPrio = (a, b) => ((a.fresh === "old" ? 0 : 1) - (b.fresh === "old" ? 0 : 1)) || String(a.date || "").localeCompare(String(b.date || "")) || (a.createdAt || 0) - (b.createdAt || 0) || (a.id < b.id ? -1 : 1);
-const lotsOf = pid => Object.values(S.lots).filter(l => l.pid === pid).sort(lotPrio);
+const lotsOf = (pid, rid) => Object.values(S.lots).filter(l => l.pid === pid && (rid ? l.adhocRid === rid : !l.adhocRid)).sort(lotPrio);
+const isAdhoc = r => !!(r && r.adhoc);
+const adhocChip = r => isAdhoc(r) ? ' <span class="chip tiny adh">เฉพาะกิจ</span>' : "";
+const pullBtn = (r, cls) => isAdhoc(r) ? `<button class="btn ${cls}" data-act="adhocadd" data-id="${esc(r.id)}">+ เพิ่มสต็อก</button>` : `<button class="btn ${cls}" data-act="pull" data-id="${esc(r.id)}">+ ดึงสต็อก</button>`;
 const lotKg = l => Number(l.basketKg) > 0 ? Number(l.basketKg) : defKg();
 const sampleTag = x => x && x.sample ? ' <span class="chip tiny">ตัวอย่าง</span>' : "";
 const roundTitle = (r, p) => r.title || (p ? p.name : "ออเดอร์");
@@ -817,7 +821,7 @@ function shortBox(list, rid){
   if (!list.length) return "";
   return `<div class="callout bad"><b>ของที่ดึงมาไม่พอ ${list.length} ลูกค้า</b><ul>` + list.map(x =>
     `<li>${esc((S.customers[x.o.cid] || { name: "ลูกค้าที่ถูกลบ" }).name)}: ${shortText(x.o, x.p, x.r)}</li>`).join("") + "</ul>" +
-    (rid ? `<button class="btn sm w-only" data-act="autopull" data-id="${esc(rid)}">ดึงสต็อกเพิ่มให้พอ</button>` : "") + "</div>";
+    (rid && !isAdhoc(S.rounds[rid]) ? `<button class="btn sm w-only" data-act="autopull" data-id="${esc(rid)}">ดึงสต็อกเพิ่มให้พอ</button>` : "") + "</div>";
 }
 
 /* ---------- render ---------- */
@@ -950,12 +954,13 @@ function renameRound(rid, btn){
 async function deleteRound(rid){
   const r = S.rounds[rid]; if (!r) return false;
   const p = S.products[r.pid], os = roundOrders(rid), pulled = sum(Object.keys(r.pulls || {}), lid => flat(r.pulls[lid]));
-  const msg = `ลบใบสั่งของวันที่ ${fdate(r.date) || "(ไม่ระบุวัน)"}${p ? " (" + p.name + ")" : ""} พร้อมลูกค้า ${os.length} ราย? ลบแล้วกู้คืนและกลับไปแก้ไขไม่ได้` + (pulled ? ` สต็อกที่ดึงมา ${fmtB(pulled)} ตะกร้าจะคืนเข้าสต็อก` : "");
+  const msg = `ลบใบสั่งของวันที่ ${fdate(r.date) || "(ไม่ระบุวัน)"}${p ? " (" + p.name + ")" : ""} พร้อมลูกค้า ${os.length} ราย? ลบแล้วกู้คืนและกลับไปแก้ไขไม่ได้` + (pulled && !isAdhoc(r) ? ` สต็อกที่ดึงมา ${fmtB(pulled)} ตะกร้าจะคืนเข้าสต็อก` : "") + (isAdhoc(r) ? " (ใบเฉพาะกิจ สต็อกที่กรอกไว้จะถูกลบด้วย ไม่กระทบสต็อกจริง)" : "");
   if (!(await askConfirm(msg, "ลบถาวร"))) return false;
   return await safe(async () => {
     const ev = roundEvents(r);
     if (ev.length) await DB.doc("logs/" + rid).set({ pid: r.pid, rid, date: r.date || "", title: roundTitle(r, p), deletedAt: Date.now(), events: ev });
     for (const o of os) await DB.doc("orders/" + o.id).delete();
+    if (isAdhoc(r)) for (const l of Object.values(S.lots)) if (l.adhocRid === rid) await DB.doc("lots/" + l.id).delete();
     await DB.doc("rounds/" + rid).delete();
   }, "ลบใบสั่งของแล้ว (ประวัติยังเก็บไว้ในหน้าประวัติของ)");
 }
@@ -977,7 +982,7 @@ function viewRounds(){
   const card = x => {
     const status = x.st.n === 0 ? '<span class="chip">ยังไม่มีลูกค้า</span>' : x.st.open > 0 ? '<span class="chip live">กำลังจัด</span>' : '<span class="chip ok">จัดครบแล้ว</span>';
     const href = "#round-" + esc(x.r.id);
-    return `<div class="card rrow"><a class="dblk-a" href="${href}" style="display:flex;text-decoration:none" aria-label="เปิดใบสั่งของ">${dateBlock(x.r.date)}</a><a class="rmain" href="${href}"><h3>${esc(roundTitle(x.r, x.p))}${sampleTag(x.r)}</h3><div class="meta"><span class="chip">${esc(x.p.name)}</span></div><div class="sum">ดึงสต็อก ${fmtB(x.st.pulled)} ตะกร้า · ${x.st.n} ลูกค้า ${fmtB(x.st.b)} ตะกร้า (${fmt(x.st.kg)} กก.)${x.st.open && x.st.done ? ` · จัดแล้ว ${x.st.done}` : ""}</div></a><div class="rside">${status}<button type="button" class="btn sm danger w-only" data-act="delround" data-id="${esc(x.r.id)}">ลบ</button></div></div>`;
+    return `<div class="card rrow"><a class="dblk-a" href="${href}" style="display:flex;text-decoration:none" aria-label="เปิดใบสั่งของ">${dateBlock(x.r.date)}</a><a class="rmain" href="${href}"><h3>${esc(roundTitle(x.r, x.p))}${sampleTag(x.r)}</h3><div class="meta"><span class="chip">${esc(x.p.name)}</span>${adhocChip(x.r)}</div><div class="sum">${isAdhoc(x.r) ? "สต็อกเฉพาะกิจ" : "ดึงสต็อก"} ${fmtB(x.st.pulled)} ตะกร้า · ${x.st.n} ลูกค้า ${fmtB(x.st.b)} ตะกร้า (${fmt(x.st.kg)} กก.)${x.st.open && x.st.done ? ` · จัดแล้ว ${x.st.done}` : ""}</div></a><div class="rside">${status}<button type="button" class="btn sm danger w-only" data-act="delround" data-id="${esc(x.r.id)}">ลบ</button></div></div>`;
   };
   const active = items.filter(x => x.st.open > 0 || x.st.n === 0), past = items.filter(x => !(x.st.open > 0 || x.st.n === 0));
   h += shortBox(shortList(openOrders()), null);
@@ -1030,10 +1035,10 @@ const lockBtn = (o, cls) => o.status === "packed"
 function phoneRound(r, p, P, lots, orders, cols, st){
   const AG = ageRanks(lots);
   const totPull = sum(cols, c => pullSum(r, c.id)), totUsed = sum(orders, o => P.rows[o.id].baskets);
-  let h = `<div class="card pcrd"><div class="bar-row"><h3>สต็อกที่ดึงมาใช้</h3><button class="btn sm primary w-only" data-act="pull" data-id="${esc(r.id)}">+ ดึงสต็อก</button></div>`;
-  if (!lots.length) h += '<p class="muted">ยังไม่ได้ดึงสต็อก กด + ดึงสต็อก หรือใส่ลูกค้าก่อนแล้วกด ดึงตามออเดอร์ ให้ระบบดึงให้</p>';
+  let h = `<div class="card pcrd"><div class="bar-row"><h3>${isAdhoc(r) ? "สต็อกเฉพาะกิจ" : "สต็อกที่ดึงมาใช้"}</h3>${pullBtn(r, "sm primary w-only")}</div>`;
+  if (!lots.length) h += '<p class="muted">${isAdhoc(r) ? "ยังไม่มีสต็อก กด + เพิ่มสต็อก แล้วกรอกจำนวนเอง" : "ยังไม่ได้ดึงสต็อก กด + ดึงสต็อก หรือใส่ลูกค้าก่อนแล้วกด ดึงตามออเดอร์ ให้ระบบดึงให้"}</p>';
   else {
-    h += `<div class="mx"><table class="m pt"><thead><tr><th>${esc(p.word)}</th>${lots.map(l => `<th class="${ageCls(AG, l, "aget").trim()}"><span class="rn">${esc(l.name)}${Number(l.basketKg) > 0 ? " ×" + fmt(l.basketKg) : ""}</span><span class="ro2">${freshChip(l)}${ageChip(AG, l)}</span><button class="btn sm ghost w-only" data-act="rmlot" data-id="${esc(r.id)}" data-lid="${esc(l.id)}">เอาออก</button></th>`).join("")}<th>เหลือ/ขาด</th></tr></thead><tbody>`;
+    h += `<div class="mx"><table class="m pt"><thead><tr><th>${esc(p.word)}</th>${lots.map(l => `<th class="${ageCls(AG, l, "aget").trim()}"><span class="rn">${esc(l.name)}${Number(l.basketKg) > 0 ? " ×" + fmt(l.basketKg) : ""}</span><span class="ro2">${freshChip(l)}${ageChip(AG, l)}</span>${isAdhoc(r) ? `<button class="btn sm ghost w-only" data-act="editlot" data-id="${esc(l.id)}">แก้</button>` : ""}<button class="btn sm ghost w-only" data-act="rmlot" data-id="${esc(r.id)}" data-lid="${esc(l.id)}">${isAdhoc(r) ? "ลบ" : "เอาออก"}</button></th>`).join("")}<th>เหลือ/ขาด</th></tr></thead><tbody>`;
     for (const c of cols){
       const pulled = pullSum(r, c.id), used = sum(orders, o => P.rows[o.id].allocC[c.id] || 0), sh = sum(orders, o => P.rows[o.id].shortC[c.id] || 0), lf = leftOf(P, lots, c.id), diff = lf.b;
       h += `<tr><th scope="row" class="rn">${esc(c.name)}</th>${lots.map(l => { const pv = qget(r.pulls, l.id, c.id);
@@ -1111,7 +1116,7 @@ function viewRound(){
   const P = PLANS[r.id], lots = P.lots, orders = roundOrders(r.id), cols = p.cols, st = roundStats(r);
   const nL = Math.max(1, lots.length), nO = Math.max(1, orders.length);
   let h = back;
-  h += `<div class="bar-row"><div class="ptitle">${dateBlock(r.date, "sm")}<div class="tcol"><h2><button type="button" class="ttl" data-act="rename" data-id="${esc(r.id)}" title="กดเพื่อเปลี่ยนชื่อ">${esc(roundTitle(r, p))}${sampleTag(r)}<span class="pen" aria-hidden="true">✎</span></button></h2><span class="chip">${esc(p.name)}</span></div></div><div class="pbtns w-only"><button class="btn" data-act="restock" data-id="${esc(p.id)}">+ เติมสต็อก</button><button class="btn" data-act="editround" data-id="${esc(r.id)}">แก้ไขใบสั่งของ</button><button class="btn" data-act="autopull" data-id="${esc(r.id)}">ดึงตามออเดอร์</button></div>${DL ? `<button class="btn" data-act="xlsx" data-id="${esc(r.id)}">ส่งออก Excel</button>` : ""}</div>`;
+  h += `<div class="bar-row"><div class="ptitle">${dateBlock(r.date, "sm")}<div class="tcol"><h2><button type="button" class="ttl" data-act="rename" data-id="${esc(r.id)}" title="กดเพื่อเปลี่ยนชื่อ">${esc(roundTitle(r, p))}${sampleTag(r)}<span class="pen" aria-hidden="true">✎</span></button></h2><span class="chip">${esc(p.name)}</span>${adhocChip(r)}</div></div><div class="pbtns w-only">${isAdhoc(r) ? "" : `<button class="btn" data-act="restock" data-id="${esc(p.id)}">+ เติมสต็อก</button>`}<button class="btn" data-act="editround" data-id="${esc(r.id)}">แก้ไขใบสั่งของ</button>${isAdhoc(r) ? "" : `<button class="btn" data-act="autopull" data-id="${esc(r.id)}">ดึงตามออเดอร์</button>`}</div>${DL ? `<button class="btn" data-act="xlsx" data-id="${esc(r.id)}">ส่งออก Excel</button>` : ""}</div>`;
   if (r.note) h += `<div class="note">${esc(r.note)}</div>`;
   h += shortBox(shortList(orders), r.id);
   if (!UI.rv){ try { UI.rv = localStorage.getItem("rv"); } catch (e) {} if (UI.rv !== "sheet" && UI.rv !== "phone") UI.rv = "auto"; }
@@ -1126,7 +1131,7 @@ function viewRound(){
   h += ageLegend(AG);
   const totUsedAll = sum(orders, o => P.rows[o.id].baskets);
   h += `<div class="mx"><table class="m sheet"><thead><tr><th class="c1" rowspan="2">${esc(p.word)}</th>`;
-  h += `<th class="gl" colspan="${nL}">สต็อกที่ดึงมาใช้ <button class="btn sm w-only" data-act="pull" data-id="${esc(r.id)}">+ ดึงสต็อก</button></th><th class="gs" colspan="3">สรุป</th>`;
+  h += `<th class="gl" colspan="${nL}">${isAdhoc(r) ? "สต็อกเฉพาะกิจ" : "สต็อกที่ดึงมาใช้"} ${pullBtn(r, "sm w-only")}</th><th class="gs" colspan="3">สรุป</th>`;
   const addB = `<button class="btn sm primary w-only" data-act="addord" data-id="${esc(r.id)}">+ ลูกค้า</button>`;
   if (!orders.length) h += `<th class="gr" colspan="1">ลูกค้า ${addB}</th>`;
   else {
@@ -1139,7 +1144,7 @@ function viewRound(){
     h += `<th class="gs gsx" colspan="1">สรุป</th>`;
   }
   h += "</tr><tr>";
-  h += lots.length ? lots.map(l => `<th class="lh${ageCls(AG, l, "aget")}"><button type="button" class="lx w-only" data-act="rmlot" data-id="${esc(r.id)}" data-lid="${esc(l.id)}" title="เอาชุดนี้ออกจากใบ" aria-label="เอาออก ${esc(l.name)}">✕</button><span class="rn">${esc(l.name)}${Number(l.basketKg) > 0 ? " ×" + fmt(l.basketKg) : ""}</span><span class="ro2">${freshChip(l)}${ageChip(AG, l)}${l.kind ? `<span class="chip">${esc(l.kind)}</span>` : ""}</span></th>`).join("") : '<th class="zero">ยังไม่ได้ดึงสต็อก</th>';
+  h += lots.length ? lots.map(l => `<th class="lh${ageCls(AG, l, "aget")}"><button type="button" class="lx w-only" data-act="rmlot" data-id="${esc(r.id)}" data-lid="${esc(l.id)}" title="${isAdhoc(r) ? "ลบชุดนี้" : "เอาชุดนี้ออกจากใบ"}" aria-label="เอาออก ${esc(l.name)}">✕</button>${isAdhoc(r) ? `<button type="button" class="lx w-only" data-act="editlot" data-id="${esc(l.id)}" title="แก้ไขชุดนี้" aria-label="แก้ไข ${esc(l.name)}" style="right:auto;left:2px">✎</button>` : ""}<span class="rn">${esc(l.name)}${Number(l.basketKg) > 0 ? " ×" + fmt(l.basketKg) : ""}</span><span class="ro2">${freshChip(l)}${ageChip(AG, l)}${l.kind ? `<span class="chip">${esc(l.kind)}</span>` : ""}</span></th>`).join("") : '<th class="zero">ยังไม่ได้ดึงสต็อก</th>';
   h += "<th>ดึง</th><th>ใช้</th><th>เหลือ/ขาด</th>";
   h += orders.length ? orders.map(o => {
     const c = S.customers[o.cid], row = P.rows[o.id], done = o.status === "packed", ex = exclShort(o, p);
@@ -1184,7 +1189,7 @@ function viewRound(){
   }).join("") + `<td class="sepl"></td></tr>`;
   h += "</tbody></table></div>";
   if (advOn()) h += weightCheck(r, P, lots, cols, orders);
-  if (!lots.length) h += emptyBlock("ยังไม่ได้ดึงสต็อกมาวาง", "กด + ดึงสต็อก เลือกชุดที่จะใช้วันนี้ (เช่น ตะวัน เก่า / ใหม่) หรือใส่ลูกค้าก่อนแล้วกด ดึงตามออเดอร์ ให้ระบบดึงให้", `<div class="pbtns w-only"><button class="btn primary" data-act="pull" data-id="${esc(r.id)}">+ ดึงสต็อก</button><button class="btn" data-act="restock" data-id="${esc(p.id)}">+ เติมสต็อก</button></div>`);
+  if (!lots.length) h += isAdhoc(r) ? emptyBlock("ยังไม่มีสต็อก", "ใบเฉพาะกิจกรอกสต็อกเอง ไม่ดึงจากสต็อกจริง กด + เพิ่มสต็อก ใส่ชื่อชุดและจำนวนตะกร้า", `<div class="pbtns w-only">${pullBtn(r, "primary")}</div>`) : emptyBlock("ยังไม่ได้ดึงสต็อกมาวาง", "กด + ดึงสต็อก เลือกชุดที่จะใช้วันนี้ (เช่น ตะวัน เก่า / ใหม่) หรือใส่ลูกค้าก่อนแล้วกด ดึงตามออเดอร์ ให้ระบบดึงให้", `<div class="pbtns w-only"><button class="btn primary" data-act="pull" data-id="${esc(r.id)}">+ ดึงสต็อก</button><button class="btn" data-act="restock" data-id="${esc(p.id)}">+ เติมสต็อก</button></div>`);
   return h;
 }
 
@@ -1318,7 +1323,24 @@ function viewConfig(){
   const prodCard = `<div class="card"><h3>สินค้าและลำดับ</h3><p class="sum" style="margin:4px 0 8px">สินค้าอันแรกจะอยู่หน้าสุดในรายการ และเป็นตัวเลือกเริ่มต้นตอนสร้างใบสั่งของ เพิ่มสินค้าได้ที่นี่ ที่หน้าสต็อกรายวัน หรือตอนสร้างใบสั่งของ</p><div class="plist">${plist.map((q, i) => `<div class="prow"><span class="pno">${i + 1}</span><b>${esc(q.name)}</b><small>${q.cols.length} ${esc(q.word)}</small><span class="sp"></span><span class="w-only prow-b">${i > 0 ? `<button type="button" class="btn sm" data-act="ptop" data-id="${esc(q.id)}">ขึ้นบนสุด</button><button type="button" class="btn sm" data-act="pup" data-id="${esc(q.id)}" aria-label="เลื่อนขึ้น">↑</button>` : ""}${i < plist.length - 1 ? `<button type="button" class="btn sm" data-act="pdown" data-id="${esc(q.id)}" aria-label="เลื่อนลง">↓</button>` : ""}<button type="button" class="btn sm" data-act="editprod" data-id="${esc(q.id)}">แก้ไข</button></span></div>`).join("")}</div><div class="rowx" style="margin-top:10px"><button type="button" class="btn sm primary w-only" data-act="addprod">+ เพิ่มสินค้า</button></div></div>`;
   return lookCard + prodCard + `<div class="card"><h3>น้ำหนักต่อตะกร้ามาตรฐาน</h3><p class="sum" style="margin:4px 0 12px">สต็อกและออเดอร์นับเป็นตะกร้า ค่านี้ใช้คำนวณน้ำหนักรวมเป็นกิโลกรัมเมื่อชุดหรือลูกค้าไม่ได้ระบุน้ำหนักเอง</p><div class="inl"><input id="cfg-w" type="number" inputmode="decimal" step="any" min="0" value="${esc(defKg())}" aria-label="น้ำหนักต่อตะกร้ามาตรฐาน"> <span>กก. ต่อ 1 ตะกร้า</span></div></div>
   <div class="card help"><h3>ใช้งานยังไง</h3><ol><li>แท็บ สต็อกรายวัน: กด เติมสต็อก เลือกวันและเวลา เพิ่มชื่อทีละชุด (เช่น ตะวัน ×23) ติ๊กใหม่หรือเก่า ใส่จำนวนตะกร้าของแต่ละเบอร์ ของที่เหลือจะยกมาแสดงในวันถัดไปเอง</li><li>แท็บ ออเดอร์: กด สร้างใบสั่งของใหม่ เลือกสินค้า จะได้ตารางแบบใบสั่งของ แถวคือเบอร์</li><li>ฝั่งซ้าย: กด + ดึงสต็อก เลือกชุดที่จะใช้วันนี้ แล้วพิมพ์จำนวนที่ดึงในช่องได้เลย หรือใส่ลูกค้าก่อนแล้วกด ดึงตามออเดอร์ ให้ระบบดึงจากชุดเก่าก่อน</li><li>ฝั่งขวา: กด + ลูกค้า เลือกรูปแบบการสั่ง ลูกค้าแบบ เจาะเบอร์ พิมพ์จำนวนในช่องได้ตรงๆ ลูกค้าแบบ รวม หรือ เอาที่เหลือ ระบบคำนวณจากของที่ดึงมาวางไว้</li></ol><p>ลูกค้ามี 3 แบบ ระบบจัดตามลำดับนี้</p><ul><li><b>เจาะเบอร์</b> ใส่จำนวนตะกร้าของแต่ละเบอร์ จัดก่อนเสมอ ถ้าไม่พอช่องจะขึ้นสีแดงว่าขาดเท่าไหร่</li><li><b>รวม ไม่เจาะเบอร์</b> ใส่จำนวนตะกร้ารวม ระบบกระจายตามของที่ดึงมา เลือกเบอร์หรือชุดที่ไม่เอาได้</li><li><b>เอาที่เหลือ</b> เอาของที่เหลือหลังลูกค้าคนอื่น ยกเว้นที่ไม่เอา ตั้งเป็นเปอร์เซ็นต์ได้ 100% คือเกือบทั้งหมด 30% คือเอาแต่น้อย</li></ul><p>ถ้าพอใจกับตัวเลขที่คำนวณให้แล้ว กด ล็อกเบอร์ ที่หัวคอลัมน์ลูกค้า จะเปลี่ยนเป็นเจาะเบอร์ตามตัวเลขนั้น จะได้ไม่เปลี่ยนตามของที่ดึงอีก ใบสั่งของแต่ละวันแยกกัน ของที่ดึงแล้วจะหักออกจากสต็อกทันที ถ้าดึงเกินใช้ก็พิมพ์ลดจำนวนที่ดึง สต็อกจะคืนให้</p></div>
-  <div class="card help"><h3>ให้ทีมงานช่วยกรอก</h3><p>ข้อมูลทั้งหมดอยู่ในหน้านี้และทุกคนที่เปิดเห็นตรงกัน ถ้าอยากให้คนในทีมช่วยกรอกด้วย ให้แชร์หน้านี้แล้วให้สิทธิ์ผู้ร่วมใช้งาน ส่วนคนที่ให้ดูอย่างเดียวจะเห็นแต่แก้ไม่ได้</p></div>`;
+  <div class="card help"><h3>ให้ทีมงานช่วยกรอก</h3><p>ข้อมูลทั้งหมดอยู่ในหน้านี้และทุกคนที่เปิดเห็นตรงกัน ถ้าอยากให้คนในทีมช่วยกรอกด้วย ให้แชร์หน้านี้แล้วให้สิทธิ์ผู้ร่วมใช้งาน ส่วนคนที่ให้ดูอย่างเดียวจะเห็นแต่แก้ไม่ได้</p></div>
+  <div class="card"><h3>ล้างโปรแกรม</h3><p class="sum" style="margin:4px 0 10px">ลบข้อมูลทั้งหมด ได้แก่ สินค้า ลูกค้า สต็อก ใบสั่งของ และประวัติ ให้โปรแกรมว่างเปล่า กู้คืนไม่ได้</p><button type="button" class="btn danger w-only" data-act="wipe">ล้างโปรแกรมทั้งหมด</button></div>`;
+}
+function openWipe(){
+  const cnt = [S.products, S.customers, S.lots, S.rounds, S.orders, S.logs || {}].map(m => Object.keys(m).length);
+  const m = modal("ล้างโปรแกรมทั้งหมด", `<p>จะลบถาวร: สินค้า ${cnt[0]} · ลูกค้า ${cnt[1]} · ชุดสต็อก ${cnt[2]} · ใบสั่งของ ${cnt[3]} · ออเดอร์ลูกค้า ${cnt[4]} · ประวัติ ${cnt[5]} รายการ กู้คืนไม่ได้เลย</p><div class="fld"><label for="wipe-t">พิมพ์คำว่า <b>ล้าง</b> เพื่อยืนยัน</label><input id="wipe-t" autocomplete="off"></div>`, '<button type="button" class="btn" data-close>ยกเลิก</button><span class="sp"></span><button type="submit" class="btn danger" id="wipe-go" disabled>ล้างทั้งหมด</button>');
+  const t = $("#wipe-t", m.body), go = $("#wipe-go", m.form);
+  t.addEventListener("input", () => { go.disabled = t.value.trim() !== "ล้าง"; });
+  m.form.addEventListener("submit", async e => {
+    e.preventDefault(); if (t.value.trim() !== "ล้าง") return;
+    go.disabled = true;
+    const ok = await safe(async () => {
+      for (const [col, mp] of [["orders", S.orders], ["rounds", S.rounds], ["lots", S.lots], ["customers", S.customers], ["products", S.products], ["logs", S.logs || {}]])
+        for (const id of Object.keys(mp)) await DB.doc(col + "/" + id).delete();
+    }, "ล้างโปรแกรมแล้ว");
+    if (ok){ m.close(); location.hash = "plan"; schedule(); }
+  });
+  t.focus();
 }
 
 /* ---------- data writes ---------- */
@@ -1379,6 +1401,11 @@ async function setQty(oid, cid, val){
 }
 async function removeLotColumn(rid, lid){
   const rd = S.rounds[rid], l = S.lots[lid]; if (!rd) return;
+  if (isAdhoc(rd)){
+    if (!(await askConfirm(`ลบชุด ${l ? lotLabel(l) : ""} ออกจากใบเฉพาะกิจนี้? (ไม่กระทบสต็อกจริง)`, "ลบชุด"))) return;
+    const b2 = Object.assign({}, rd); delete b2.id; b2.pulls = Object.assign({}, rd.pulls); delete b2.pulls[lid];
+    await safe(async () => { await DB.doc("rounds/" + rid).set(b2); await DB.doc("lots/" + lid).delete(); }, "ลบชุดแล้ว"); schedule(); return;
+  }
   if (flat(rd.pulls[lid]) > 0 && !(await askConfirm(`เอาชุด ${l ? lotLabel(l) : ""} ออกจากใบนี้? สต็อกที่ดึงมา ${fmtB(flat(rd.pulls[lid]))} ตะกร้าจะคืนเข้าสต็อก`, "เอาออก"))) return;
   const body = Object.assign({}, rd); delete body.id; body.pulls = Object.assign({}, rd.pulls); delete body.pulls[lid];
   await safe(() => DB.doc("rounds/" + rid).set(body), "เอาชุดออกแล้ว");
@@ -1414,8 +1441,9 @@ function openRound(rid){
   const prods = sortedProducts();
   if (!ex && !prods.length){ toast("เพิ่มสินค้าก่อน", true); return; }
   const hasOrders = ex ? roundOrders(ex.id).length > 0 || flat(ex.pulls) > 0 || Object.keys(ex.pulls || {}).length > 0 : false;
-  const d = ex ? clone(ex) : { pid: prods[0].id, title: "", date: todayStr(), note: "", pname: "", pcols: "2, 3, 4, 5, 6, 7", pword: "เบอร์" };
+  const d = ex ? clone(ex) : { pid: prods[0].id, title: "", date: todayStr(), note: "", pname: "", pcols: "2, 3, 4, 5, 6, 7", pword: "เบอร์", mode: "normal" };
   const m = modal(ex ? "แก้ไขหัวข้อใบสั่งของ" : "สร้างใบสั่งของใหม่", `
+    ${ex ? (isAdhoc(ex) ? '<p class="hint">โหมดเฉพาะกิจ (สต็อกกรอกเอง ไม่ยุ่งกับสต็อกจริง)</p>' : "") : `<div class="fld"><label for="r-mode">โหมดใบสั่งของ</label><select id="r-mode" data-f="mode"><option value="normal"${d.mode === "adhoc" ? "" : " selected"}>โหมดปกติ: ดึงจากสต็อกที่มี เลือกลูกค้า</option><option value="adhoc"${d.mode === "adhoc" ? " selected" : ""}>โหมดเฉพาะกิจ: กรอกสต็อกเอง ไม่ยุ่งกับสต็อกจริง</option></select></div>`}
     <div class="fld"><label for="r-pid">สินค้าที่จะแยก</label><select id="r-pid" data-f="pid"${hasOrders ? " disabled" : ""}>${prods.map(q => `<option value="${esc(q.id)}"${q.id === d.pid ? " selected" : ""}>${esc(q.name)}</option>`).join("")}${ex ? "" : '<option value="__new">+ เพิ่มสินค้าใหม่…</option>'}</select>${hasOrders ? '<span class="hint">เปลี่ยนสินค้าไม่ได้เพราะมีลูกค้าหรือสต็อกที่ดึงมาแล้ว</span>' : ""}</div>
     ${ex ? "" : `<div class="fld" data-newp hidden><label for="r-pname">ชื่อสินค้าใหม่</label><input id="r-pname" data-f="pname" placeholder="เช่น กุ้ง" autocomplete="off"><label for="r-pcols" style="margin-top:8px">เบอร์หรือชนิดที่มี (คั่นด้วยจุลภาค)</label><input id="r-pcols" data-f="pcols" value="2, 3, 4, 5, 6, 7" autocomplete="off"><label for="r-pword" style="margin-top:8px">เรียกคอลัมน์ว่า</label><input id="r-pword" data-f="pword" value="เบอร์" autocomplete="off"><span class="hint">เพิ่มเบอร์หรือแก้ไขทีหลังได้ที่หน้าตั้งค่า หรือหน้าสต็อกรายวัน</span></div>`}
     <div class="fld"><label for="r-date">วันที่</label><input id="r-date" type="date" data-f="date" value="${esc(d.date)}"></div>
@@ -1449,6 +1477,7 @@ function openRound(rid){
     }
     const body = { pid: newPid, title: String(d.title || "").trim(), date: d.date || todayStr(), note: String(d.note || "").trim(), createdAt: ex ? ex.createdAt || Date.now() : Date.now() };
     if (ex && ex.sample) body.sample = true;
+    if (!ex && d.mode === "adhoc") body.adhoc = true;
     if (ex){
       const upd = { title: body.title, date: body.date, note: body.note };
       if (await safe(() => DB.doc("rounds/" + ex.id).update(upd), "บันทึกแล้ว")) m.close();
@@ -1457,7 +1486,7 @@ function openRound(rid){
     const id = rid6("r");
     if (await safe(() => DB.doc("rounds/" + id).set(body), "สร้างใบสั่งของแล้ว")){
       UI.lastPid = newPid; m.close();
-      S.rounds[id] = normRound(Object.assign({}, body, { id })); location.hash = "round-" + id; setTimeout(() => openPull(id), 120);
+      S.rounds[id] = normRound(Object.assign({}, body, { id })); location.hash = "round-" + id; setTimeout(() => body.adhoc ? openRestock(null, null, id) : openPull(id), 120);
     }
   });
   const f = $("select, input", m.body); if (f) f.focus();
@@ -1815,9 +1844,9 @@ function openCustomer(cid){
     `${ex ? '<button type="button" class="btn danger" data-del>ลบลูกค้า</button>' : ""}<span class="sp"></span><button type="button" class="btn" data-close>ยกเลิก</button><button type="submit" class="btn primary">บันทึก</button>`);
   m.form.addEventListener("click", async e => {
     if (!e.target.closest("[data-del]")) return;
-    if (openOrders().some(o => o.cid === ex.id)) return toast("ลูกค้ารายนี้ยังมีใบที่ยังไม่จัดอยู่ ลบหรือติ๊กจัดแล้วก่อน", true);
-    if (!(await askConfirm("ลบลูกค้า " + ex.name + "?", "ลบลูกค้า"))) return;
-    if (await safe(() => DB.doc("customers/" + ex.id).delete(), "ลบลูกค้าแล้ว")) m.close();
+    const mine = Object.values(S.orders).filter(o => o.cid === ex.id);
+    if (!(await askConfirm("ลบลูกค้า " + ex.name + "?" + (mine.length ? ` คอลัมน์ของลูกค้ารายนี้ในใบสั่งของ ${mine.length} รายการจะถูกลบด้วย` : ""), "ลบลูกค้า"))) return;
+    if (await safe(async () => { for (const o of mine) await DB.doc("orders/" + o.id).delete(); await DB.doc("customers/" + ex.id).delete(); }, "ลบลูกค้าแล้ว")){ m.close(); schedule(); }
   });
   m.form.addEventListener("submit", async e => {
     e.preventDefault();
@@ -1893,20 +1922,22 @@ function openProduct(pid){
 }
 
 /* add stock: one or several lots at once (name x weight, new/old, quantity per number). Also edits one lot. */
-function openRestock(pid0, lotId){
+const usedin_txt = a => a.length ? ` ชุดนี้ถูกดึงไปใช้ใน ${a.length} ใบสั่งของ จะถูกเอาออกจากใบเหล่านั้นด้วย` : "";
+function openRestock(pid0, lotId, adhocRid){
   const exLot = lotId ? S.lots[lotId] : null;
+  const ar = (exLot && exLot.adhocRid ? S.rounds[exLot.adhocRid] : null) || (adhocRid ? S.rounds[adhocRid] : null);
   const prods = sortedProducts();
   if (!prods.length){ toast("เพิ่มสินค้าก่อน", true); return; }
-  const startPid = exLot ? exLot.pid : (pid0 && S.products[pid0] ? pid0 : (UI.rid && S.rounds[UI.rid] && S.products[S.rounds[UI.rid].pid] ? S.rounds[UI.rid].pid : (UI.spid && S.products[UI.spid] ? UI.spid : prods[0].id)));
+  const startPid = ar ? ar.pid : exLot ? exLot.pid : (pid0 && S.products[pid0] ? pid0 : (UI.rid && S.rounds[UI.rid] && S.products[S.rounds[UI.rid].pid] ? S.rounds[UI.rid].pid : (UI.spid && S.products[UI.spid] ? UI.spid : prods[0].id)));
   const blank = () => ({ name: "", kind: "", basketKg: "", fresh: "new", qty: {}, note: "" });
-  const d = { pid: startPid, date: exLot ? exLot.date : todayStr(), time: exLot ? exLot.time || "" : nowTime(), rows: exLot ? [{ name: exLot.name, kind: exLot.kind || "", basketKg: Number(exLot.basketKg) > 0 ? exLot.basketKg : "", fresh: exLot.fresh, qty: clone(exLot.received), note: exLot.note || "" }] : [blank()] };
-  const m = modal(exLot ? "แก้ไขชุดสต็อก" : "เติมสต็อก", "", `${exLot ? '<button type="button" class="btn danger" data-del>ลบชุดนี้</button>' : ""}<span class="sp"></span><button type="button" class="btn" data-close>ยกเลิก</button><button type="submit" class="btn primary">บันทึกสต็อก</button>`);
+  const d = { pid: startPid, date: ar ? ar.date || todayStr() : exLot ? exLot.date : todayStr(), time: ar ? "" : exLot ? exLot.time || "" : nowTime(), rows: exLot ? [{ name: exLot.name, kind: exLot.kind || "", basketKg: Number(exLot.basketKg) > 0 ? exLot.basketKg : "", fresh: exLot.fresh, qty: clone(exLot.received), note: exLot.note || "" }] : [blank()] };
+  const m = modal(ar ? (exLot ? "แก้ไขสต็อกเฉพาะกิจ" : "เพิ่มสต็อกเฉพาะกิจ") : exLot ? "แก้ไขชุดสต็อก" : "เติมสต็อก", "", `${exLot ? '<button type="button" class="btn danger" data-del>ลบชุดนี้</button>' : ""}<span class="sp"></span><button type="button" class="btn" data-close>ยกเลิก</button><button type="submit" class="btn primary">บันทึกสต็อก</button>`);
   const prod = () => S.products[d.pid];
   const names = () => Array.from(new Set(Object.values(S.lots).map(l => l.name).filter(Boolean)));
   const lastWeight = nm => { const l = Object.values(S.lots).filter(x => x.name === nm && Number(x.basketKg) > 0).sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0))[0]; return l ? l.basketKg : ""; };
   function draw(){
     const p = prod(), def = defKg();
-    let h = `<div class="rowx"><select id="rs-pid" data-pid aria-label="สินค้า"${exLot ? " disabled" : ""}>${prods.map(q => `<option value="${esc(q.id)}"${q.id === d.pid ? " selected" : ""}>${esc(q.name)}</option>`).join("")}</select><input id="rs-date" type="date" data-dt="date" value="${esc(d.date)}" aria-label="วันที่รับของ"><input id="rs-time" type="time" data-dt="time" value="${esc(d.time)}" aria-label="เวลา"></div>`;
+    let h = `<div class="rowx"><select id="rs-pid" data-pid aria-label="สินค้า"${exLot || ar ? " disabled" : ""}>${prods.map(q => `<option value="${esc(q.id)}"${q.id === d.pid ? " selected" : ""}>${esc(q.name)}</option>`).join("")}</select>${ar ? "" : `<input id="rs-date" type="date" data-dt="date" value="${esc(d.date)}" aria-label="วันที่รับของ"><input id="rs-time" type="time" data-dt="time" value="${esc(d.time)}" aria-label="เวลา">`}</div>`;
     h += `<datalist id="rs-names">${names().map(n => `<option value="${esc(n)}">`).join("")}</datalist>`;
     h += `<div class="rwrap"><table class="rt"><thead><tr><th style="text-align:left">ชื่อ / ของใคร</th>${p.cols.map(c => `<th><span>${esc(p.word)}</span><span class="vn">${esc(c.name)}</span></th>`).join("")}${exLot ? "" : "<th></th>"}</tr></thead><tbody>${d.rows.map((r, i) => `<tr><td class="first"><input class="nm" data-nm="${i}" list="rs-names" value="${esc(r.name)}" placeholder="ชื่อ เช่น ตะวัน" aria-label="ชื่อชุดที่ ${i + 1}" autocomplete="off"><div class="sub"><input data-wt="${i}" type="number" inputmode="decimal" step="any" min="0" value="${esc(r.basketKg)}" placeholder="×${fmt(def)}" aria-label="น้ำหนักต่อตะกร้า กก."><input data-kd="${i}" value="${esc(r.kind)}" placeholder="ชนิด" aria-label="ชนิด เช่น ดี ไม่ดี" style="width:80px"><span class="seg s" role="group" aria-label="ใหม่หรือเก่า"><button type="button" data-fr="${i}|new" aria-pressed="${r.fresh === "new"}">ใหม่</button><button type="button" data-fr="${i}|old" aria-pressed="${r.fresh === "old"}">เก่า</button></span></div></td>${p.cols.map(c => `<td>${numInput("rq-" + i + "-" + c.id, `data-q="${i}|${esc(c.id)}" aria-label="${esc(r.name || "ชุดที่ " + (i + 1))} ${esc(p.word + " " + c.name)}"`, r.qty[c.id], "0")}</td>`).join("")}${exLot ? "" : `<td><button type="button" class="btn sm ghost" data-rmr="${i}" aria-label="ลบแถว">✕</button></td>`}</tr>`).join("")}</tbody></table></div>`;
     h += `<div class="rowx">${exLot ? "" : '<button type="button" class="btn sm" data-addrow>+ เพิ่มชื่อ</button>'}<span class="hint" id="rs-sum"></span></div><div class="fld"><label for="rs-note">หมายเหตุ (ไม่บังคับ)</label><input id="rs-note" data-note value="${esc(d.rows[0] ? d.rows[0].note : "")}" placeholder="${d.rows.length > 1 ? "ใช้กับทุกชุดที่เติมครั้งนี้" : ""}" autocomplete="off"></div><p class="hint">น้ำหนัก ×กก. ว่างไว้ = ${fmt(def)} กก. ชุดที่ติ๊ก "เก่า" ระบบจะดึงให้ลูกค้าก่อน ตัวเลขทั้งหมดเป็นตะกร้า</p>`;
@@ -1936,10 +1967,13 @@ function openRestock(pid0, lotId){
     else if (b.hasAttribute("data-addrow")){ d.rows.push(blank()); draw(); const ins = m.body.querySelectorAll("[data-nm]"); ins[ins.length - 1].focus(); }
     else if (b.dataset.rmr != null){ if (d.rows.length > 1){ d.rows.splice(+b.dataset.rmr, 1); draw(); } }
     else if (b.hasAttribute("data-del")){
-      const used = Object.keys(S.rounds).some(rid => S.rounds[rid].pulls && S.rounds[rid].pulls[exLot.id]);
-      if (used) return toast("ชุดนี้ถูกดึงไปใช้ในใบสั่งของแล้ว ลบไม่ได้ ให้เอาออกจากใบนั้นก่อน หรือแก้จำนวนเป็น 0", true);
-      if (!(await askConfirm("ลบชุด " + lotName(exLot) + "?", "ลบชุด"))) return;
-      if (await safe(() => DB.doc("lots/" + exLot.id).delete(), "ลบชุดแล้ว")) m.close();
+      if (ar){ m.close(); removeLotColumn(ar.id, exLot.id); return; }
+      const usedIn = Object.values(S.rounds).filter(r2 => r2.pulls && r2.pulls[exLot.id]);
+      if (!(await askConfirm("ลบชุด " + lotName(exLot) + "?" + (usedin_txt(usedIn)), "ลบชุด"))) return;
+      if (await safe(async () => {
+        for (const r2 of usedIn){ const b2 = Object.assign({}, r2); delete b2.id; b2.pulls = Object.assign({}, r2.pulls); delete b2.pulls[exLot.id]; await DB.doc("rounds/" + r2.id).set(b2); }
+        await DB.doc("lots/" + exLot.id).delete();
+      }, "ลบชุดแล้ว")){ m.close(); schedule(); }
     }
   });
   m.form.addEventListener("submit", async e => {
@@ -1950,18 +1984,30 @@ function openRestock(pid0, lotId){
     if (rows.some(r => !r.name.trim())) return toast("มีชุดที่ยังไม่ได้ใส่ชื่อ", true);
     if (rows.some(r => flat(r.qty) <= 0 && !exLot)) return toast("มีชุดที่ยังไม่ได้ใส่จำนวนตะกร้า", true);
     if (!d.date) return toast("เลือกวันที่", true);
-    if (exLot){
-      const bad = p.cols.find(c => (Number(rows[0].qty[c.id]) || 0) < (PULL[K(exLot.id, c.id)] || 0) - EPS);
-      if (bad) return toast(`${p.word} ${bad.name} ถูกดึงไปใช้แล้ว ${fmtB(PULL[K(exLot.id, bad.id)])} ตะกร้า ใส่น้อยกว่านี้ไม่ได้`, true);
+    const clampList = [];
+    if (exLot && !ar){
+      for (const r2 of Object.values(S.rounds)){ const pl = r2.pulls && r2.pulls[exLot.id]; if (!pl) continue; const np = {}; let ch = false;
+        p.cols.forEach(c => { const v = Number(pl[c.id]) || 0, mx = Number(rows[0].qty[c.id]) || 0, nv = Math.min(v, mx); if (nv > 0) np[c.id] = nv; if (nv < v - EPS) ch = true; });
+        if (ch) clampList.push([r2, np]); }
+      if (clampList.length && !(await askConfirm(`ใส่น้อยกว่าที่ดึงไปใช้แล้ว ระบบจะลดจำนวนที่ดึงในอีก ${clampList.length} ใบสั่งของให้เท่ากับที่มี`, "ตกลง"))) return;
     }
+    const newPulls = {};
     const ok = await safe(async () => {
       for (const r of rows){
         const received = {}; p.cols.forEach(c => { const n = Number(r.qty[c.id]); if (n > 0) received[c.id] = n; });
         const body = { pid: d.pid, name: r.name.trim(), kind: r.kind.trim(), basketKg: Number(r.basketKg) > 0 ? Number(r.basketKg) : null, fresh: r.fresh, date: d.date, time: d.time || "", received, note: String(r.note || "").trim(), createdAt: exLot ? exLot.createdAt || Date.now() : Date.now() + rows.indexOf(r) };
         if (exLot && exLot.sample) body.sample = true;
-        await DB.doc("lots/" + (exLot ? exLot.id : rid6("l"))).set(body);
+        const lid = exLot ? exLot.id : rid6("l");
+        if (ar){ body.adhocRid = ar.id; newPulls[lid] = received; }
+        await DB.doc("lots/" + lid).set(body);
+      }
+      for (const [r2, np] of clampList){ const b2 = Object.assign({}, r2); delete b2.id; b2.pulls = Object.assign({}, r2.pulls, { [exLot.id]: np }); await DB.doc("rounds/" + r2.id).set(b2); }
+      if (ar){
+        const rd0 = S.rounds[ar.id] || ar, b2 = Object.assign({}, rd0); delete b2.id; b2.pulls = Object.assign({}, rd0.pulls, newPulls);
+        await DB.doc("rounds/" + ar.id).set(b2);
       }
     }, exLot ? "บันทึกแล้ว" : "เติมสต็อกแล้ว");
+    if (ok && ar){ m.close(); schedule(); return; }
     if (ok){ if (!UI.rid) { UI.spid = d.pid; UI.sday = d.date; } m.close(); }
   });
   draw(); const f = $("input.nm", m.body); if (f && !exLot) f.focus();
@@ -2003,6 +2049,8 @@ $("#view").addEventListener("click", e => {
   else if (a === "addprod") openProduct();
   else if (a === "editprod") openProduct(id);
   else if (a === "restock") openRestock(id);
+  else if (a === "adhocadd") openRestock(null, null, id);
+  else if (a === "wipe") openWipe();
   else if (a === "editlot") openRestock(null, id);
   else if (a === "lpick"){ UI.lpid = id; UI.lown = ""; render(); }
   else if (a === "ptop" || a === "pup" || a === "pdown") moveProduct(id, a === "ptop" ? "top" : a === "pup" ? "up" : "down");
@@ -2041,7 +2089,7 @@ window.addEventListener("hashchange", () => { readHash(); render(); window.scrol
 /* ---------- remote storage (Vercel): same doc/collection interface the page already uses ---------- */
 const Remote = (function(){
   let pass = ""; try { pass = localStorage.getItem("shop-pass") || ""; } catch (e) {}
-  let role = null, state = { v: 0, c: {} }, ready = false, pending = 0, chain = Promise.resolve(), connecting = null;
+  let role = null, state = { v: 0, c: {} }, ready = false, pending = 0, gen = 0, chain = Promise.resolve(), connecting = null;
   const subs = [];
   const isObj = x => x && typeof x === "object" && !Array.isArray(x);
   const merge = (a, b) => { const o = Object.assign({}, a); Object.keys(b).forEach(k => { const v = b[k]; if (isObj(v) && v.__delete__ === true) delete o[k]; else o[k] = isObj(v) && isObj(o[k]) ? merge(o[k], v) : v; }); return o; };
@@ -2063,10 +2111,12 @@ const Remote = (function(){
     });
   }
   async function pull(force){
+    const g0 = gen;
     const j = await api({ action: "read", v: force ? 0 : state.v });
     role = j.role;
     if (j.same) return false;
-    if (pending > 0) return false;
+    if (pending > 0 || gen !== g0) return false;      /* a write started meanwhile: this reply is stale */
+    if (!force && j.v < state.v) return false;
     state = { v: j.v, c: j.c || {} }; ready = true; notify(); return true;
   }
   async function connect(){
@@ -2089,7 +2139,7 @@ const Remote = (function(){
     state.c[col] = state.c[col] || {};
     if (op.op === "update" && !(id in state.c[col])) return Promise.reject(err("not_found", "ไม่พบข้อมูล"));
     if (op.op === "set") state.c[col][id] = cl(op.data); else if (op.op === "update") state.c[col][id] = merge(state.c[col][id], cl(op.data)); else if (op.op === "delete") delete state.c[col][id];
-    pending++; notify();
+    pending++; gen++; notify();
     const p = chain.then(() => api({ action: "write", ops: [op] }));
     chain = p.catch(() => {});
     return p.then(j => { pending--; if (pending === 0){ state = { v: j.v, c: j.c }; notify(); } }, e => { pending--; pull(true).catch(() => {}); if (e.code === "auth"){ try { localStorage.removeItem("shop-pass"); } catch (x) {} } throw e; });
